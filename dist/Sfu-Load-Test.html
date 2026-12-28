@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>ChatZooo SFU 32 Test</title>
+<style>body{font-family:system-ui;background:#12081f;color:#fff;margin:20px}button{padding:10px 18px;border:0;border-radius:10px;background:#a855f7;color:#fff;font-weight:700;cursor:pointer}select,input{padding:9px;border-radius:8px}#grid{display:grid;grid-template-columns:repeat(auto-fill,150px);gap:8px;margin-top:14px}video{width:150px;height:84px;background:#000;border-radius:8px;object-fit:cover}#log{white-space:pre-wrap;background:#1e1033;padding:12px;border-radius:10px;margin-top:12px;font-size:13px}</style></head>
+<body>
+<h2>Group call server test (fake people)</h2>
+<p>Worker URL: <input id="base" size="52" value="https://chatzooo-call.sunalevle.workers.dev"></p>
+<p>Fake people:
+<select id="n"><option>8</option><option>16</option><option selected>32</option></select>
+Mode:
+<select id="mode"><option value="app" selected>App-like: 12 videos + all audio</option><option value="full">Full: all videos</option></select>
+<button id="start">Start test</button> <button id="stop">Stop</button></p>
+<div id="log">Ready.</div><div id="grid"></div>
+<script>
+const $=id=>document.getElementById(id);let pcs=[],timer=null;
+const log=m=>{$('log').textContent+='\n'+m};
+const post=async(path,body)=>{const r=await fetch($('base').value.replace(/\/$/,'')+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(path+' '+r.status+' '+(d.errorDescription||d.error||''));return d};
+const waitIce=pc=>new Promise(r=>{if(pc.iceGatheringState==='complete')return r();const c=()=>{if(pc.iceGatheringState==='complete'){pc.removeEventListener('icegatheringstatechange',c);r()}};pc.addEventListener('icegatheringstatechange',c);setTimeout(r,1200)});
+const ice={iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun.cloudflare.com:3478'}]};
+function fakeStream(i){
+ const c=document.createElement('canvas');c.width=160;c.height=90;const x=c.getContext('2d');let f=0;
+ const draw=()=>{x.fillStyle=`hsl(${(i*37)%360} 70% 35%)`;x.fillRect(0,0,160,90);x.fillStyle='#fff';x.font='bold 40px system-ui';x.fillText(i,60,58);x.font='13px system-ui';x.fillText('f'+(f++),60,80)};
+ draw();const iv=setInterval(draw,200);pcs.push({close:()=>clearInterval(iv)});
+ const v=c.captureStream(5);
+ const ac=new AudioContext(),osc=ac.createOscillator(),g=ac.createGain(),dst=ac.createMediaStreamDestination();
+ osc.frequency.value=200+i*10;g.gain.value=0.001;osc.connect(g).connect(dst);osc.start();
+ return new MediaStream([v.getVideoTracks()[0],dst.stream.getAudioTracks()[0]]);
+}
+let states=[];
+async function publishOnce(i){
+ const {sessionId}=await post('/session/new',{});
+ const pc=new RTCPeerConnection(ice);pcs.push(pc);states.push(pc);
+ const stream=fakeStream(i),entries=[];
+ stream.getTracks().forEach(t=>{const tr=pc.addTransceiver(t,t.kind==='video'?{direction:'sendonly',sendEncodings:[{maxBitrate:80000,maxFramerate:8}]}:{direction:'sendonly'});entries.push({tr,trackName:'test'+i+'-'+t.kind})});
+ const offer=await pc.createOffer();await pc.setLocalDescription(offer);await waitIce(pc);
+ const res=await post('/tracks/new',{sessionId,sessionDescription:{type:'offer',sdp:pc.localDescription.sdp},tracks:entries.map(e=>({location:'local',mid:e.tr.mid,trackName:e.trackName}))});
+ if(res.sessionDescription)await pc.setRemoteDescription(res.sessionDescription);
+ return sessionId;
+}
+async function publish(i){
+ try{return await publishOnce(i)}
+ catch(e){log('Person '+i+' first try failed ('+e.message+'), retrying...');await new Promise(r=>setTimeout(r,1000));return publishOnce(i)}
+}
+$('stop').onclick=()=>{pcs.forEach(p=>{try{p.close()}catch{}});pcs=[];clearInterval(timer);log('Stopped.')};
+$('start').onclick=async()=>{
+ $('start').disabled=true;$('log').textContent='Starting...';$('grid').innerHTML='';
+ const N=+$('n').value,sessions=[];
+ try{
+  for(let i=1;i<=N;i++){sessions.push(await publish(i));log('Fake person '+i+'/'+N+' joined and sending');await new Promise(r=>setTimeout(r,150));}
+  log('Connected fake people: '+states.filter(p=>p.connectionState==='connected').length+'/'+N+' (states: '+states.map(p=>p.connectionState).join(',')+')');
+  const {sessionId}=await post('/session/new',{});
+  const pc=new RTCPeerConnection(ice);pcs.push(pc);let gotV=0,gotA=0;
+  pc.ontrack=e=>{if(e.track.kind==='video'){gotV++;const v=document.createElement('video');v.autoplay=v.muted=v.playsInline=true;v.srcObject=new MediaStream([e.track]);$('grid').appendChild(v)}else gotA++};
+  const wantV=$('mode').value==='full'?N:Math.min(12,N);
+  for(let s=0;s<N;s+=4){
+   const tracks=[];
+   for(let i=s+1;i<=Math.min(s+4,N);i++){tracks.push({location:'remote',sessionId:sessions[i-1],trackName:'test'+i+'-audio'});if(i<=wantV)tracks.push({location:'remote',sessionId:sessions[i-1],trackName:'test'+i+'-video'})}
+   const res=await post('/tracks/new',{sessionId,tracks});
+   if(res.sessionDescription){await pc.setRemoteDescription(res.sessionDescription);const a=await pc.createAnswer();await pc.setLocalDescription(a);await waitIce(pc);await post('/renegotiate',{sessionId,sessionDescription:{type:'answer',sdp:pc.localDescription.sdp}})}
+   log('Subscribed up to person '+Math.min(s+4,N));
+  }
+  let sec=0;timer=setInterval(async()=>{sec+=2;let liveV=0,liveA=0,bytes=0;
+   (await pc.getStats()).forEach(r=>{if(r.type==='inbound-rtp'&&r.bytesReceived>0){bytes+=r.bytesReceived;if(r.kind==='video')liveV++;else liveA++}});
+   log(sec+'s: receiving video '+liveV+'/'+wantV+', audio '+liveA+'/'+N+', total '+(bytes/1048576).toFixed(2)+' MB');
+   if(sec>=10){clearInterval(timer);log(liveA===N&&liveV===wantV?'\nRESULT: PASS - server handled '+N+' people.':'\nRESULT: check numbers above. If audio is full but video is less, this laptop could not decode all videos; the app only shows 12 videos.');}
+  },2000);
+ }catch(e){log('ERROR: '+e.message)}
+ $('start').disabled=false;
+};
+</script></body></html>
